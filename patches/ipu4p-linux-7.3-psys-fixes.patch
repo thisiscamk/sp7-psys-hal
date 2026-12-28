@@ -1,0 +1,268 @@
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.cmd' '--exclude=*.mod*' '--exclude=Module.symvers' '--exclude=modules.order' '--exclude=*.a' '--exclude=.git' a/drivers/media/pci/intel/ipu4/ipu4-psys.c b/drivers/media/pci/intel/ipu4/ipu4-psys.c
+--- a/drivers/media/pci/intel/ipu4/ipu4-psys.c	2026-12-28 07:34:59.300868220 +0800
++++ b/drivers/media/pci/intel/ipu4/ipu4-psys.c	2026-12-28 17:21:51.937403719 +0800
+@@ -13,10 +13,14 @@
+ #include <uapi/linux/sched/types.h>
+ #include <linux/module.h>
+ #include <linux/fs.h>
++#include <asm/cacheflush.h>
+ 
+ #include "ipu.h"
++#include "ipu-dma.h"
++#include "ipu-mmu.h"
+ #include "ipu-psys.h"
+ #include "ipu-platform-regs.h"
++#include "ipu-platform-buttress-regs.h"
+ #include "ipu-trace.h"
+ #define CREATE_TRACE_POINTS
+ #define IPU_PG_KCMD_TRACE
+@@ -141,6 +145,66 @@
+ 			   base + IPU_REG_PSYS_INFO_SEG_DATA_MASTER(i));
+ }
+ 
++static void psys_flush_kcmd_buffers(struct ipu_psys_kcmd *kcmd)
++{
++	unsigned int bi;
++
++	if (!kcmd || !kcmd->kbufs)
++		return;
++
++	for (bi = 0; bi < kcmd->nbuffers; bi++) {
++		struct ipu_psys_kbuffer *kb = kcmd->kbufs[bi];
++		struct scatterlist *sg;
++		unsigned int prev;
++		int si;
++		bool dup = false;
++
++		if (!kb || !kb->sgt)
++			continue;
++		for (prev = 0; prev < bi; prev++) {
++			if (kcmd->kbufs[prev] == kb) {
++				dup = true;
++				break;
++			}
++		}
++		if (dup)
++			continue;
++
++		for_each_sg(kb->sgt->sgl, sg, kb->sgt->orig_nents, si)
++			clflush_cache_range(page_to_virt(sg_page(sg)),
++					    sg->length);
++	}
++}
++
++static void psys_flush_mmu_tables(struct ipu_psys *psys)
++{
++	void __iomem *base = psys->pdata->base;
++	struct device *aiommu = psys->adev->iommu;
++	struct ipu_mmu *mmu = aiommu ? dev_get_drvdata(aiommu) : NULL;
++	unsigned int i;
++
++	if (mmu && mmu->dmap && mmu->dmap->mmu_info) {
++		struct ipu_mmu_info *mi = mmu->dmap->mmu_info;
++		u32 *pgtbl = (u32 *)mi->pgtbl;
++
++		clflush_cache_range(pgtbl, PAGE_SIZE);
++		clflush_cache_range(phys_to_virt((phys_addr_t)mi->dummy_l2_tbl << 12), PAGE_SIZE);
++		for (i = 0; i < 1024; i++) {
++			if (pgtbl[i] != mi->dummy_l2_tbl)
++				clflush_cache_range(phys_to_virt((phys_addr_t)pgtbl[i] << 12), PAGE_SIZE);
++		}
++	}
++
++	/* Read L1_PHYS then invalidate TLB on all 3 PSYS IOMMUs */
++	readl(base + IPU_PSYS_IOMMU0_OFFSET + 0x04);
++	writel(0x1, base + IPU_PSYS_IOMMU0_OFFSET + 0x00);
++	readl(base + IPU_PSYS_IOMMU1_OFFSET + 0x04);
++	writel(0xffff, base + IPU_PSYS_IOMMU1_OFFSET + 0x00);
++	readl(base + IPU_PSYS_IOMMU1R_OFFSET + 0x04);
++	writel(0xffff, base + IPU_PSYS_IOMMU1R_OFFSET + 0x00);
++	wmb();
++}
++
+ void ipu_psys_setup_hw(struct ipu_psys *psys)
+ {
+ 	void __iomem *base = psys->pdata->base;
+@@ -181,6 +245,18 @@
+ 	/* Write CDC FIFO threshold values for psys */
+ 	for (i = 0; i < psys->pdata->ipdata->hw_variant.cdc_fifos; i++)
+ 		writel(thd[i], base + IPU_REG_PSYS_CDC_THRESHOLD(i));
++
++	/* Ensure PSYS clock override is active on Ice Lake IPU4P */
++	{
++		void __iomem *bbase = psys->adev->isp->base;
++		u32 cur = readl(bbase + BUTTRESS_REG_PS_FREQ_CTL);
++
++		if (!(cur & BIT(7)))
++			writel(cur | BIT(7) | BIT(31),
++			       bbase + BUTTRESS_REG_PS_FREQ_CTL);
++	}
++
++	psys_flush_mmu_tables(psys);
+ }
+ 
+ /*
+@@ -409,6 +485,16 @@
+ 		ipu_buttress_remove_psys_constraint(psys->adev->isp,
+ 						    &kcmd->constraint);
+ 
++	/*
++	 * PSYS MMU1/MMU1R DMA is non-snooping and Linux 7.3 skips
++	 * dma_sync_*_for_cpu when dev_dma_skip_sync is set. Invalidate
++	 * CPU cache lines for PG and terminal buffers before returning.
++	 */
++	if (kcmd->kpg && kcmd->kpg->pg)
++		clflush_cache_range(kcmd->kpg->pg, kcmd->kpg->pg_size);
++	if (!error)
++		psys_flush_kcmd_buffers(kcmd);
++
+ 	if (!early_pg_transfer && kcmd->pg_user && kcmd->kpg->pg) {
+ 		struct ipu_psys_kbuffer *kbuf;
+ 
+@@ -595,6 +681,8 @@
+ 	 * two different calls, making driver responsible to flush pg between
+ 	 * start and disown library calls.
+ 	 */
++	psys_flush_mmu_tables(psys);
++	psys_flush_kcmd_buffers(kcmd);
+ 	clflush_cache_range(kcmd->kpg->pg, kcmd->kpg->pg_size);
+ 	ret = ipu_fw_psys_pg_disown(kcmd);
+ 	if (ret) {
+@@ -720,8 +808,12 @@
+ 					continue;
+ 				/* Found an expired but running command */
+ 				dev_err(&psys->adev->dev,
+-					"kcmd:0x%llx[0x%llx] taking too long\n",
+-					kcmd->user_token, kcmd->issue_id);
++					"kcmd:0x%llx[0x%llx] taking too long (spc=0x%x pc=0x%x isp0=0x%x pc=0x%x)\n",
++					kcmd->user_token, kcmd->issue_id,
++					readl(psys->pdata->base + IPU_PSYS_REG_SPC_STATUS_CTRL),
++					readl(psys->pdata->base + IPU_PSYS_REG_SPC_STATUS_CTRL + 0x9c),
++					readl(psys->pdata->base + IPU_PSYS_REG_ISP0_STATUS_CTRL),
++					readl(psys->pdata->base + IPU_PSYS_REG_ISP0_STATUS_CTRL + 0x130));
+ 				r = ipu_psys_kcmd_abort(psys, kcmd);
+ 				if (r)
+ 					goto stop_failed;
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.cmd' '--exclude=*.mod*' '--exclude=Module.symvers' '--exclude=modules.order' '--exclude=*.a' '--exclude=.git' a/drivers/media/pci/intel/ipu4/ipu4-resources.c b/drivers/media/pci/intel/ipu4/ipu4-resources.c
+--- a/drivers/media/pci/intel/ipu4/ipu4-resources.c	2026-12-28 07:34:59.300868220 +0800
++++ b/drivers/media/pci/intel/ipu4/ipu4-resources.c	2026-12-28 09:19:56.984071807 +0800
+@@ -148,7 +148,7 @@
+ 	unsigned long retl;
+ 
+ 	if (resource_req <= 0)
+-		return 0;
++		return -ENXIO;
+ 
+ 	if (alloc->resources >= IPU_MAX_RESOURCES) {
+ 		dev_err(dev, "out of resource handles\n");
+@@ -184,7 +184,7 @@
+ 	unsigned long retl;
+ 
+ 	if (memory_resource_req <= 0)
+-		return 0;
++		return -ENXIO;
+ 
+ 	if (alloc->resources >= IPU_MAX_RESOURCES) {
+ 		dev_err(dev, "out of resource handles\n");
+@@ -287,6 +287,8 @@
+ 				ret = ipu_psys_allocate_one_resource
+ 				    (dev, process,
+ 				     &pool->dev_channels[resid], &pm, resid, alloc);
++				if (ret == -ENXIO)
++					continue;
+ 				if (ret)
+ 					goto free_out;
+ 				ret = ipu_fw_psys_set_process_dev_chn_offset(process, resid,
+@@ -312,6 +314,8 @@
+ 				    (dev, process,
+ 				     &pool->ext_memory[mem_bank_id],
+ 				     &pm, mem_type_id, mem_bank_id, alloc);
++				if (ret == -ENXIO)
++					continue;
+ 				if (ret)
+ 					goto free_out;
+ 				/* no return value check here because fw api will
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.cmd' '--exclude=*.mod*' '--exclude=Module.symvers' '--exclude=modules.order' '--exclude=*.a' '--exclude=.git' a/drivers/media/pci/intel/ipu-isys-queue.c b/drivers/media/pci/intel/ipu-isys-queue.c
+--- a/drivers/media/pci/intel/ipu-isys-queue.c	2026-12-28 07:34:59.283868262 +0800
++++ b/drivers/media/pci/intel/ipu-isys-queue.c	2026-12-28 17:22:02.073010911 +0800
+@@ -7,6 +7,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/module.h>
+ #include <linux/string.h>
++#include <asm/cacheflush.h>
+ 
+ #include <media/media-entity.h>
+ #include <media/videobuf2-dma-contig.h>
+@@ -171,10 +172,23 @@
+ 	struct ipu_isys_queue *aq = vb2_queue_to_ipu_isys_queue(vb->vb2_queue);
+ 	struct ipu_isys_video *av = ipu_isys_queue_to_video(aq);
+ 	struct ipu_isys_buffer *ib = vb2_buffer_to_ipu_isys_buffer(vb);
++	unsigned int i;
+ 
+ 	dev_dbg(&av->isys->adev->dev, "buffer: %s: %s\n", av->vdev.name,
+ 		__func__);
+ 
++	/*
++	 * Linux 7.3 skips dma_sync_*_for_cpu when dev_dma_skip_sync is set.
++	 * Ensure CPU cache lines for captured frames are invalidated before
++	 * returning buffers to user space.
++	 */
++	for (i = 0; i < vb->num_planes; i++) {
++		void *vaddr = vb2_plane_vaddr(vb, i);
++
++		if (vaddr)
++			clflush_cache_range(vaddr, vb2_plane_size(vb, i));
++	}
++
+ 	if (ib->req) {
+ 		struct ipu_isys_request *ireq = to_ipu_isys_request(ib->req);
+ 		unsigned long flags;
+diff -ruN '--exclude=*.o' '--exclude=*.ko' '--exclude=*.cmd' '--exclude=*.mod*' '--exclude=Module.symvers' '--exclude=modules.order' '--exclude=*.a' '--exclude=.git' a/drivers/media/pci/intel/ipu-psys.c b/drivers/media/pci/intel/ipu-psys.c
+--- a/drivers/media/pci/intel/ipu-psys.c	2026-12-28 07:34:59.284868260 +0800
++++ b/drivers/media/pci/intel/ipu-psys.c	2026-12-28 19:28:09.441832447 +0800
+@@ -413,7 +413,8 @@
+ 		struct iosys_map dmap;
+ 
+ 		iosys_map_set_vaddr(&dmap, kbuf->kaddr);
+-		dma_buf_vunmap(kbuf->dbuf, &dmap);
++		dma_buf_vunmap_unlocked(kbuf->dbuf, &dmap);
++		kbuf->kaddr = NULL;
+ 	}
+ 	if (kbuf->sgt)
+ 		dma_buf_unmap_attachment(kbuf->db_attach,
+@@ -448,7 +449,8 @@
+ 					struct iosys_map dmap;
+ 
+ 					iosys_map_set_vaddr(&dmap, kbuf->kaddr);
+-					dma_buf_vunmap(kbuf->dbuf, &dmap);
++					dma_buf_vunmap_unlocked(kbuf->dbuf, &dmap);
++					kbuf->kaddr = NULL;
+ 				}
+ 				dma_buf_unmap_attachment(kbuf->db_attach,
+ 							 kbuf->sgt,
+@@ -603,12 +605,12 @@
+ 
+ 	kbuf->dma_addr = sg_dma_address(kbuf->sgt->sgl);
+ 
+-	ret = dma_buf_vmap(kbuf->dbuf, &dmap);
++	ret = dma_buf_vmap_unlocked(kbuf->dbuf, &dmap);
+ 	if (ret) {
+ 		ret = -EINVAL;
+ 		goto error_unmap;
+ 	}
+-    kbuf->kaddr = dmap.vaddr;
++	kbuf->kaddr = dmap.vaddr;
+ 
+ mapbuf_end:
+ 
+@@ -658,7 +660,9 @@
+ 	/* From now on it is not safe to use this kbuffer */
+ 	kbuf->valid = false;
+ 
+-	dma_buf_vunmap(kbuf->dbuf, &dmap);
++	iosys_map_set_vaddr(&dmap, kbuf->kaddr);
++	dma_buf_vunmap_unlocked(kbuf->dbuf, &dmap);
++	kbuf->kaddr = NULL;
+ 	dma_buf_unmap_attachment(kbuf->db_attach, kbuf->sgt, DMA_BIDIRECTIONAL);
+ 
+ 	dma_buf_detach(kbuf->dbuf, kbuf->db_attach);

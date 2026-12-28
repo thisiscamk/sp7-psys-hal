@@ -1,0 +1,17 @@
+[Unit]
+Description=Surface Pro 7 Intel IPU4P Hardware-ISP PipeWire Camera Daemon
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+PartOf=pipewire.service
+
+[Service]
+Type=simple
+# Adjust paths if installed outside ~/Work/sp7-psys-hal
+WorkingDirectory=%h/Work/sp7-psys-hal
+Environment=SP7_CPF_DIR=%h/Work/sp7-psys-hal/win-drv/extracted
+ExecStart=%h/Work/sp7-psys-hal/bin/sp7-camd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
