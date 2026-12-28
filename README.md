@@ -41,7 +41,7 @@ OV5693 / OV8865 (MIPI CSI-2)
   Extract from your official Microsoft Surface Pro 7 Windows driver MSI (or Windows partition under `C:\Windows\System32\DriverStore\FileRepository\`) and place in `win-drv/extracted/`:
   - `OV5693_13P2BA540_ICL.cpf`
   - `OV8865_XXX_CNL.cpf`
-- **Build tools & libraries:** `gcc`, `make`, `patch`, `git`, `pkg-config`, kernel headers (`/lib/modules/$(uname -r)/build`), `libpipewire-0.3` dev headers, `wireplumber`.
+- **Build tools & libraries:** `gcc`, `make`, `patch`, `git`, `dkms`, `pkg-config`, kernel headers (`/lib/modules/$(uname -r)/build`), `libpipewire-0.3` dev headers, `wireplumber`.
 
 ## Build & Install
 
@@ -56,11 +56,11 @@ OV5693 / OV8865 (MIPI CSI-2)
    cp /path/to/OV5693_13P2BA540_ICL.cpf /path/to/OV8865_XXX_CNL.cpf win-drv/extracted/
    ```
 
-3. **Install the patched kernel modules, udev rules, and boot config:**
+3. **Install the patched kernel modules via DKMS, plus udev rules and boot config:**
    ```bash
    sudo ./scripts/install_sp7_psys_hal.sh
    ```
-   *(Installs into `/usr/lib/modules/$(uname -r)/extra/sp7-psys-hal/` without overwriting stock `sp7-ipu4p` DKMS modules.)*
+   *(Registers and installs `sp7-psys-hal/0.1.0` via DKMS so all 5 `intel-ipu4p*` modules automatically rebuild on kernel updates, coexisting cleanly with stock `sp7-ipu4p` sensor drivers.)*
 
 4. **Configure WirePlumber & enable the user service:**
    ```bash
