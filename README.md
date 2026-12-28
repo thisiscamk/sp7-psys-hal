@@ -1,6 +1,6 @@
-# sp7-psys-hal
+# Surface Pro 7 Camera — Intel IPU4P Hardware ISP (`sp7-psys-hal`)
 
-**Hardware-accelerated Intel IPU4P PSYS ISP userspace HAL and PipeWire camera daemon for the Microsoft Surface Pro 7 on Linux.**
+**Hardware-accelerated Intel IPU4P PSYS ISP userspace HAL, continuous rear autofocus, and on-demand PipeWire / V4L2 camera daemon for the Microsoft Surface Pro 7 on Linux.**
 
 Replaces CPU-bound `libcamera` SoftISP with the Surface Pro 7's native **Intel IPU4P (Ice Lake, PCI `8086:8a19`) hardware ISP (`/dev/ipu-psys0`, Program Group 156)** and closed-loop hardware 3A (AE / AWB / PA / SA / GBCE), exposing both cameras natively to desktop apps (browsers, Meet/Zoom, OBS, Snapshot) via PipeWire.
 
