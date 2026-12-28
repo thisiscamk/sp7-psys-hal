@@ -1144,7 +1144,7 @@ static void on_param_changed(void *userdata, uint32_t id, const struct spa_pod *
         SPA_PARAM_BUFFERS_size,    SPA_POD_Int((int32_t)frame_bytes),
         SPA_PARAM_BUFFERS_stride,  SPA_POD_Int((int32_t)w),
         SPA_PARAM_BUFFERS_align,   SPA_POD_Int(16),
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr)));
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
     params[1] = spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
@@ -1190,15 +1190,13 @@ static int init_camera_stream(struct app_ctx *app, struct cam_stream *cam) {
     for (int i = 0; i < cam->nmodes; i++) {
         struct spa_rectangle sz = SPA_RECTANGLE(cam->modes[i].out_w, cam->modes[i].out_h);
         struct spa_fraction fps = SPA_FRACTION(30, 1);
-        struct spa_fraction fps_min = SPA_FRACTION(15, 1);
-        struct spa_fraction fps_max = SPA_FRACTION(30, 1);
         params[i] = spa_pod_builder_add_object(
             &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
             SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_video),
             SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
             SPA_FORMAT_VIDEO_format,   SPA_POD_Id(SPA_VIDEO_FORMAT_NV12),
             SPA_FORMAT_VIDEO_size,     SPA_POD_Rectangle(&sz),
-            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&fps, &fps_min, &fps_max));
+            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps));
     }
 
     int rc = pw_stream_connect(cam->stream,

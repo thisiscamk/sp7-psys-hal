@@ -73,7 +73,10 @@ OV5693 / OV8865 (MIPI CSI-2)
    systemctl --user enable --now sp7-camd.service
    ```
 
-5. **Reboot** (if `intel_ipu6` was previously bound to PCI `00:05.0`), then verify:
+5. **Enable PipeWire cameras in Chromium (if using Chromium/Brave/Electron):**
+   Add `WebRtcPipeWireCamera` to `--enable-features=...` in `~/.config/chromium-flags.conf` (or enable `chrome://flags/#enable-webrtc-pipewire-camera`) and restart Chromium.
+
+6. **Reboot** (if `intel_ipu6` was previously bound to PCI `00:05.0`), then verify:
    ```bash
    wpctl status   # Should list Surface Pro 7 Front Camera and Surface Pro 7 Rear Camera
    ```
