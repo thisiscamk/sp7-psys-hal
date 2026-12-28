@@ -22,7 +22,9 @@ fi
 rm -rf /usr/src/sp7-psys-hal-*
 rm -rf "/usr/lib/modules/$KVER/extra/sp7-psys-hal"
 rm -f /etc/modprobe.d/99-sp7-psys-hal.conf
+rm -f /etc/modprobe.d/zz-sp7-psys-hal.conf
 rm -f /etc/modules-load.d/sp7-psys-hal.conf
+rm -f /etc/modules-load.d/sp7-psys-hal-v4l2loopback.conf
 rm -f /etc/udev/rules.d/72-sp7-ipu-psys.rules
 rm -f "$TARGET_HOME/.config/wireplumber/wireplumber.conf.d/91-disable-ipu4p-libcamera.conf"
 

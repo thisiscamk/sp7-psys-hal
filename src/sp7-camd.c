@@ -61,6 +61,16 @@ extern ipu_pg_die_t _ipu_pg_die_init_with_kernel_bitmap(
 #define PG156_KBM      0x1d1f43fbfffdffdeULL
 #define MAX_MODES      4
 
+/* v4l2loopback >= 0.13 private client-usage event ABI */
+#define V4L2LOOPBACK_EVENT_BASE    (V4L2_EVENT_PRIVATE_START)
+#define V4L2LOOPBACK_EVENT_OFFSET  0x08E00000
+#define V4L2_EVENT_PRI_CLIENT_USAGE \
+    (V4L2LOOPBACK_EVENT_BASE + V4L2LOOPBACK_EVENT_OFFSET + 1)
+
+struct v4l2_event_client_usage {
+    uint32_t count;
+};
+
 #define LOG(fmt, ...) fprintf(stderr, "[sp7-camd] " fmt "\n", ##__VA_ARGS__)
 
 static volatile sig_atomic_t g_quit = 0;
@@ -94,6 +104,8 @@ struct hw_paths {
     char rear_sensor_name[64];
     char rear_csi_dev[64];
     char rear_csi_name[64];
+    char rear_vcm_dev[64];
+    char rear_vcm_name[64];
 };
 
 struct app_ctx;
@@ -115,8 +127,14 @@ struct cam_stream {
     struct spa_source *trigger_ev;
     struct spa_video_info_raw video_info;
 
+    /* Optional legacy V4L2 loopback bridge (/dev/video60 or /dev/video61) */
+    const char *v4l2_dev;
+    int v4l2_fd;
+    uint32_t v4l2_w, v4l2_h;
+
     /* Protected by app->mgr_mtx */
-    bool want_streaming;
+    bool want_pw;
+    bool want_v4l2;
     int selected_mode;
     uint32_t config_gen;
 
@@ -147,6 +165,8 @@ struct app_ctx {
     pthread_cond_t mgr_cond;
     pthread_t mgr_tid;
     bool mgr_started;
+    pthread_t v4l2_tid;
+    bool v4l2_mon_started;
 };
 
 static int64_t now_ns(void) {
@@ -232,13 +252,20 @@ static int discover_hardware(struct hw_paths *hw) {
                  hw->rear_sensor_name, sizeof(hw->rear_sensor_name));
     find_v4l_dev("Intel IPU4 CSI-2 0", true, hw->rear_csi_dev, sizeof(hw->rear_csi_dev),
                  hw->rear_csi_name, sizeof(hw->rear_csi_name));
+    find_v4l_dev("dw9719", false, hw->rear_vcm_dev, sizeof(hw->rear_vcm_dev),
+                 hw->rear_vcm_name, sizeof(hw->rear_vcm_name));
 
     LOG("Discovered HW: media=%s cap=%s be_soc=%s",
         hw->media_dev, hw->capture_dev, hw->be_soc_dev);
     LOG("  Front: %s (%s) -> %s (%s)",
         hw->front_sensor_name, hw->front_sensor_dev, hw->front_csi_name, hw->front_csi_dev);
-    LOG("  Rear:  %s (%s) -> %s (%s)",
-        hw->rear_sensor_name, hw->rear_sensor_dev, hw->rear_csi_name, hw->rear_csi_dev);
+    LOG("  Rear:  %s (%s) -> %s (%s)%s%s%s",
+        hw->rear_sensor_name, hw->rear_sensor_dev, hw->rear_csi_name, hw->rear_csi_dev,
+        hw->rear_vcm_dev[0] ? " + VCM " : "",
+        hw->rear_vcm_dev[0] ? hw->rear_vcm_name : "",
+        hw->rear_vcm_dev[0] ? "" : " (fixed focus)");
+    if (hw->rear_vcm_dev[0])
+        LOG("  Rear VCM subdev: %s (%s)", hw->rear_vcm_name, hw->rear_vcm_dev);
     return 0;
 }
 
@@ -497,6 +524,34 @@ static void yuv420p12_to_nv12(const uint16_t *src12, uint8_t *nv12,
     }
 }
 
+static void nv12_to_yuyv(const uint8_t *nv12, uint8_t *yuyv, uint32_t w, uint32_t h) {
+    const uint8_t *yp = nv12;
+    const uint8_t *uvp = nv12 + (size_t)w * h;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *yrow = yp + (size_t)y * w;
+        const uint8_t *uvrow = uvp + (size_t)(y >> 1) * w;
+        uint8_t *dst = yuyv + (size_t)y * w * 2;
+        for (uint32_t x = 0; x < w; x += 2) {
+            dst[2 * x]     = yrow[x];
+            dst[2 * x + 1] = uvrow[x];
+            dst[2 * x + 2] = yrow[x + 1];
+            dst[2 * x + 3] = uvrow[x + 1];
+        }
+    }
+}
+
+static const char *af_status_str(ia_aiq_af_status st) {
+    switch (st) {
+    case ia_aiq_af_status_idle:            return "idle";
+    case ia_aiq_af_status_local_search:    return "local_search";
+    case ia_aiq_af_status_extended_search: return "extended_search";
+    case ia_aiq_af_status_success:         return "success";
+    case ia_aiq_af_status_fail:            return "fail";
+    case ia_aiq_af_status_depth_search:    return "depth_search";
+    default:                               return "unknown";
+    }
+}
+
 /* ---------- Hardware Streaming Session (runs on manager thread) ---------- */
 
 struct v4l2_mmap_buf {
@@ -523,14 +578,24 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
     int sfd = open(sensor_dev, O_RDWR);
     int vfd = open(app->hw.capture_dev, O_RDWR);
     int psys_fd = open("/dev/ipu-psys0", O_RDWR);
+    int vcm_fd = (cam->is_ov8865 && app->hw.rear_vcm_dev[0])
+        ? open(app->hw.rear_vcm_dev, O_RDWR) : -1;
     if (sfd < 0 || vfd < 0 || psys_fd < 0) {
         LOG("ERROR: Failed to open device(s) sfd=%d vfd=%d psys=%d (%s)",
             sfd, vfd, psys_fd, strerror(errno));
+        if (vcm_fd >= 0) close(vcm_fd);
         if (sfd >= 0) close(sfd);
         if (vfd >= 0) close(vfd);
         if (psys_fd >= 0) close(psys_fd);
         usleep(200000);
         return;
+    }
+
+    int32_t cur_lens_pos = 220;
+    if (vcm_fd >= 0) {
+        if (get_ctrl(vcm_fd, V4L2_CID_FOCUS_ABSOLUTE, &cur_lens_pos) < 0)
+            cur_lens_pos = 220;
+        LOG("Rear AF active on %s (initial focus=%d)", app->hw.rear_vcm_dev, cur_lens_pos);
     }
 
     /* Configure sensor flips (180 deg mount) and 30fps timing */
@@ -684,8 +749,11 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
     uint32_t in_rb = ((m->out_w + 50) / 51) * 64;
     uint32_t out_bytes = m->out_w * m->out_h * 3;
     size_t nv12_bytes = (size_t)m->out_w * m->out_h * 3 / 2;
+    size_t yuyv_bytes = (size_t)m->out_w * m->out_h * 2;
     bool psys_inited = false;
     uint8_t *stats_scratch = calloc(1, 512 * 1024);
+    uint8_t *yuyv_buf = (cam->v4l2_fd >= 0 && m->out_w == cam->v4l2_w && m->out_h == cam->v4l2_h)
+        ? malloc(yuyv_bytes) : NULL;
 
     /* Ensure staging buffers are large enough */
     pthread_mutex_lock(&cam->frame_mtx);
@@ -705,17 +773,25 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
     enum v4l2_buf_type btype = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(vfd, VIDIOC_STREAMON, &btype) < 0) {
         LOG("ERROR: VIDIOC_STREAMON failed: %s", strerror(errno));
+        free(yuyv_buf);
         free(stats_scratch);
         goto cleanup;
     }
 
     int cur_exp = -1, cur_gain = -1;
     int write_idx = 0;
+    uint64_t lens_move_start_us = (uint64_t)(now_ns() / 1000LL);
+    ia_aiq_af_results *last_af_res = NULL;
+    int last_af_status = -1;
+    bool af_triggered = false;
 
     while (!g_quit) {
         /* Check if stream stopped or mode changed */
         pthread_mutex_lock(&app->mgr_mtx);
-        bool keep = cam->want_streaming && (cam->config_gen == start_gen);
+        bool keep_pw = cam->want_pw;
+        bool keep_v4l2 = cam->want_v4l2;
+        int want_mode = keep_pw ? cam->selected_mode : 0;
+        bool keep = (keep_pw || keep_v4l2) && (want_mode == mode_idx) && (cam->config_gen == start_gen);
         pthread_mutex_unlock(&app->mgr_mtx);
         if (!keep) break;
 
@@ -736,6 +812,7 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
             LOG("ERROR: VIDIOC_DQBUF failed: %s", strerror(errno));
             break;
         }
+        uint64_t frame_ts_us = (uint64_t)(now_ns() / 1000LL);
 
         /* 3A + PAL */
         ia_aiq_ae_input_params ae_in = {
@@ -802,6 +879,47 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
         }
         if (exp_lines != cur_exp) { set_ctrl(sfd, V4L2_CID_EXPOSURE, exp_lines); cur_exp = exp_lines; }
         if (gain_reg != cur_gain) { set_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, gain_reg); cur_gain = gain_reg; }
+
+        /* Continuous autofocus on rear camera (DW9719 VCM + PG 156 AF stats) */
+        if (vcm_fd >= 0 && fidx >= 4) {
+            bool do_trigger = (!af_triggered && fidx == 4);
+            ia_aiq_af_input_params af_in = {
+                .frame_use = ia_aiq_frame_use_continuous,
+                .lens_position = cur_lens_pos,
+                .lens_movement_start_timestamp = lens_move_start_us,
+                .focus_mode = ia_aiq_af_operation_mode_auto,
+                .focus_range = ia_aiq_af_range_extended,
+                .focus_metering_mode = ia_aiq_af_metering_mode_auto,
+                .flash_mode = ia_aiq_flash_mode_off,
+                .focus_rect = NULL,
+                .manual_focus_parameters = NULL,
+                .trigger_new_search = do_trigger,
+            };
+            if (do_trigger) af_triggered = true;
+            ia_aiq_af_results *af_res = NULL;
+            if (ia_aiq_af_run(aiq, &af_in, &af_res) == ia_err_none && af_res) {
+                last_af_res = af_res;
+                int target = cur_lens_pos;
+                if (af_res->lens_driver_action == ia_aiq_lens_driver_action_move_to_unit)
+                    target = af_res->next_lens_position;
+                else if (af_res->lens_driver_action == ia_aiq_lens_driver_action_move_by_units)
+                    target = cur_lens_pos + af_res->next_lens_position;
+                if (target < 0) target = 0;
+                if (target > 1023) target = 1023;
+                if (target != cur_lens_pos) {
+                    if (set_ctrl(vcm_fd, V4L2_CID_FOCUS_ABSOLUTE, target) == 0) {
+                        cur_lens_pos = target;
+                        lens_move_start_us = (uint64_t)(now_ns() / 1000LL);
+                    }
+                }
+                if ((int)af_res->status != last_af_status) {
+                    LOG("Rear AF status=%s lens=%d dist=%umm",
+                        af_status_str(af_res->status), cur_lens_pos,
+                        (unsigned)af_res->current_focus_distance);
+                    last_af_status = (int)af_res->status;
+                }
+            }
+        }
 
         ia_isp_bxt_input_params isp_in = {
             .sensor_frame_params = &fparams,
@@ -941,15 +1059,27 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
                 if (ia_isp_bxt_statistics_query(isp, &stats_bin, &qr) == 0 && qr.rgbs_grid) {
                     ia_aiq_rgbs_grid *rgbs = NULL;
                     ia_aiq_grid *ir_grid = NULL;
+                    ia_aiq_af_grid *af_grid = NULL;
+                    const ia_aiq_af_grid *af_arr[1] = { NULL };
+                    unsigned int num_af = 0;
+                    if (vcm_fd >= 0 && qr.af_grid &&
+                        ia_isp_bxt_statistics_convert_af_from_binary(isp, &stats_bin, &af_grid) == 0 &&
+                        af_grid) {
+                        af_arr[0] = af_grid;
+                        num_af = 1;
+                    }
                     if (ia_isp_bxt_statistics_convert_awb_from_binary_v2(
                             isp, &stats_bin, NULL, ae_res, &rgbs, &ir_grid) == 0 && rgbs) {
                         const ia_aiq_rgbs_grid *rgbs_arr[1] = { rgbs };
                         ia_aiq_statistics_input_params_v1 sin = {
                             .frame_id = fidx + 1,
-                            .frame_timestamp = (fidx + 1) * 33333ULL,
+                            .frame_timestamp = frame_ts_us > 33333ULL ? frame_ts_us - 33333ULL : frame_ts_us,
                             .frame_ae_parameters = ae_res,
+                            .frame_af_parameters = last_af_res,
                             .rgbs_grids = rgbs_arr,
                             .num_rgbs_grids = 1,
+                            .af_grids = num_af ? af_arr : NULL,
+                            .num_af_grids = num_af,
                             .external_histograms = NULL,
                             .num_external_histograms = 0,
                             .frame_pa_parameters = pa_res,
@@ -964,15 +1094,23 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
             yuv420p12_to_nv12((const uint16_t *)tbufs[out_idx].ptr,
                               cam->frame_buf[write_idx], m->out_w, m->out_h);
 
-            pthread_mutex_lock(&cam->frame_mtx);
-            cam->ready_idx = write_idx;
-            cam->frame_ready = true;
-            cam->frame_seq = fidx;
-            cam->frame_pts = now_ns();
-            pthread_mutex_unlock(&cam->frame_mtx);
-            write_idx ^= 1;
+            if (yuyv_buf && keep_v4l2) {
+                nv12_to_yuyv(cam->frame_buf[write_idx], yuyv_buf, m->out_w, m->out_h);
+                ssize_t wr = write(cam->v4l2_fd, yuyv_buf, yuyv_bytes);
+                (void)wr;
+            }
 
-            pw_loop_signal_event(pw_thread_loop_get_loop(app->loop), cam->trigger_ev);
+            if (keep_pw) {
+                pthread_mutex_lock(&cam->frame_mtx);
+                cam->ready_idx = write_idx;
+                cam->frame_ready = true;
+                cam->frame_seq = fidx;
+                cam->frame_pts = now_ns();
+                pthread_mutex_unlock(&cam->frame_mtx);
+                write_idx ^= 1;
+
+                pw_loop_signal_event(pw_thread_loop_get_loop(app->loop), cam->trigger_ev);
+            }
         }
 
         ipu_pg_die_destroy(die);
@@ -982,6 +1120,7 @@ static void run_camera_session(struct app_ctx *app, struct cam_stream *cam,
     ioctl(vfd, VIDIOC_STREAMOFF, &btype);
     for (uint8_t i = 0; i < nt; i++) free_psys_buf(psys_fd, &tbufs[i]);
     free_psys_buf(psys_fd, &pg_buf);
+    free(yuyv_buf);
     free(stats_scratch);
 
 cleanup:
@@ -992,6 +1131,7 @@ cleanup:
     if (cmc) ia_cmc_parser_deinit(cmc);
     free(mbuf);
     free(cpf);
+    if (vcm_fd >= 0) close(vcm_fd);
     close(psys_fd);
     close(vfd);
     close(sfd);
@@ -1007,9 +1147,9 @@ static void *hw_manager_thread(void *arg) {
         uint32_t gen = 0;
         while (!g_quit) {
             for (int i = 0; i < 2; i++) {
-                if (app->cams[i].want_streaming) {
+                if (app->cams[i].want_pw || app->cams[i].want_v4l2) {
                     active = i;
-                    mode_idx = app->cams[i].selected_mode;
+                    mode_idx = app->cams[i].want_pw ? app->cams[i].selected_mode : 0;
                     gen = app->cams[i].config_gen;
                     break;
                 }
@@ -1021,6 +1161,123 @@ static void *hw_manager_thread(void *arg) {
 
         if (g_quit || active < 0) break;
         run_camera_session(app, &app->cams[active], mode_idx, gen);
+    }
+    return NULL;
+}
+
+/* ---------- Optional On-Demand Legacy V4L2 Loopback Bridge ---------- */
+
+static int init_v4l2_bridge(struct cam_stream *cam) {
+    cam->v4l2_fd = -1;
+    if (!cam->v4l2_dev || !cam->v4l2_dev[0]) return -1;
+
+    int fd = open(cam->v4l2_dev, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT)
+            LOG("V4L2 bridge %s unavailable: %s", cam->v4l2_dev, strerror(errno));
+        return -1;
+    }
+
+    struct v4l2_capability cap = {0};
+    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0 ||
+        strcmp((const char *)cap.driver, "v4l2 loopback") != 0) {
+        LOG("Skipping %s (not a v4l2loopback device)", cam->v4l2_dev);
+        close(fd);
+        return -1;
+    }
+
+    uint32_t w = cam->modes[0].out_w;
+    uint32_t h = cam->modes[0].out_h;
+    struct v4l2_format fmt = {0};
+    fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    fmt.fmt.pix.width = w;
+    fmt.fmt.pix.height = h;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    fmt.fmt.pix.bytesperline = w * 2;
+    fmt.fmt.pix.sizeimage = w * h * 2;
+    if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+        LOG("ERROR: V4L2 bridge VIDIOC_S_FMT %s failed: %s", cam->v4l2_dev, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    struct v4l2_streamparm parm = {0};
+    parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    parm.parm.output.timeperframe.numerator = 1;
+    parm.parm.output.timeperframe.denominator = 30;
+    ioctl(fd, VIDIOC_S_PARM, &parm);
+
+    /* Prime 1 black YUYV frame so exclusive_caps=1 exposes VIDEO_CAPTURE */
+    size_t frame_bytes = (size_t)w * h * 2;
+    uint8_t *blank = malloc(frame_bytes);
+    if (blank) {
+        for (size_t i = 0; i < frame_bytes; i += 2) {
+            blank[i] = 16;
+            blank[i + 1] = 128;
+        }
+        ssize_t wr = write(fd, blank, frame_bytes);
+        (void)wr;
+        free(blank);
+    }
+
+    struct v4l2_event_subscription sub = {
+        .type = V4L2_EVENT_PRI_CLIENT_USAGE,
+        .flags = V4L2_EVENT_SUB_FL_SEND_INITIAL,
+    };
+    if (ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) < 0) {
+        LOG("WARNING: %s does not support V4L2_EVENT_PRI_CLIENT_USAGE (%s); disabling bridge",
+            cam->v4l2_dev, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    cam->v4l2_fd = fd;
+    cam->v4l2_w = w;
+    cam->v4l2_h = h;
+    LOG("Registered on-demand V4L2 bridge: %s -> %s (YUYV %ux%u)",
+        cam->label, cam->v4l2_dev, w, h);
+    return 0;
+}
+
+static void *v4l2_monitor_thread(void *arg) {
+    struct app_ctx *app = arg;
+    while (!g_quit) {
+        struct pollfd pfds[2];
+        int cam_idx[2];
+        nfds_t nfds = 0;
+        for (int i = 0; i < 2; i++) {
+            if (app->cams[i].v4l2_fd >= 0) {
+                pfds[nfds].fd = app->cams[i].v4l2_fd;
+                pfds[nfds].events = POLLPRI;
+                pfds[nfds].revents = 0;
+                cam_idx[nfds] = i;
+                nfds++;
+            }
+        }
+        if (nfds == 0) break;
+
+        int pr = poll(pfds, nfds, 200);
+        if (pr <= 0) continue;
+
+        for (nfds_t k = 0; k < nfds; k++) {
+            if (!(pfds[k].revents & POLLPRI)) continue;
+            struct cam_stream *cam = &app->cams[cam_idx[k]];
+            struct v4l2_event ev = {0};
+            if (ioctl(cam->v4l2_fd, VIDIOC_DQEVENT, &ev) == 0 &&
+                ev.type == V4L2_EVENT_PRI_CLIENT_USAGE) {
+                uint32_t cnt = ((struct v4l2_event_client_usage *)&ev.u)->count;
+                bool want = (cnt > 0);
+                pthread_mutex_lock(&app->mgr_mtx);
+                if (cam->want_v4l2 != want) {
+                    cam->want_v4l2 = want;
+                    LOG("%s V4L2 bridge (%s): client %s (count=%u)",
+                        cam->label, cam->v4l2_dev, want ? "connected" : "disconnected", cnt);
+                    pthread_cond_broadcast(&app->mgr_cond);
+                }
+                pthread_mutex_unlock(&app->mgr_mtx);
+            }
+        }
     }
     return NULL;
 }
@@ -1096,8 +1353,8 @@ static void on_state_changed(void *userdata, enum pw_stream_state old,
 
     pthread_mutex_lock(&app->mgr_mtx);
     bool want = (state == PW_STREAM_STATE_STREAMING);
-    if (cam->want_streaming != want) {
-        cam->want_streaming = want;
+    if (cam->want_pw != want) {
+        cam->want_pw = want;
         pthread_cond_broadcast(&app->mgr_cond);
     }
     pthread_mutex_unlock(&app->mgr_mtx);
@@ -1273,6 +1530,7 @@ int main(int argc, char **argv) {
         .cpf_path = "OV5693_13P2BA540_ICL.cpf",
         .modes = front_modes, .nmodes = (int)(sizeof(front_modes) / sizeof(front_modes[0])),
         .is_ov8865 = false,
+        .v4l2_dev = "/dev/video60", .v4l2_fd = -1,
     };
     app.cams[1] = (struct cam_stream){
         .app = &app, .id = 1, .label = "Rear (OV8865)",
@@ -1282,16 +1540,28 @@ int main(int argc, char **argv) {
         .cpf_path = "OV8865_XXX_CNL.cpf",
         .modes = rear_modes, .nmodes = (int)(sizeof(rear_modes) / sizeof(rear_modes[0])),
         .is_ov8865 = true,
+        .v4l2_dev = "/dev/video61", .v4l2_fd = -1,
     };
 
-    if (app.hw.front_sensor_dev[0]) init_camera_stream(&app, &app.cams[0]);
-    if (app.hw.rear_sensor_dev[0])  init_camera_stream(&app, &app.cams[1]);
+    if (app.hw.front_sensor_dev[0]) {
+        init_camera_stream(&app, &app.cams[0]);
+        init_v4l2_bridge(&app.cams[0]);
+    }
+    if (app.hw.rear_sensor_dev[0]) {
+        init_camera_stream(&app, &app.cams[1]);
+        init_v4l2_bridge(&app.cams[1]);
+    }
 
     if (pthread_create(&app.mgr_tid, NULL, hw_manager_thread, &app) != 0) {
         LOG("ERROR: pthread_create failed");
         return 1;
     }
     app.mgr_started = true;
+
+    if (app.cams[0].v4l2_fd >= 0 || app.cams[1].v4l2_fd >= 0) {
+        if (pthread_create(&app.v4l2_tid, NULL, v4l2_monitor_thread, &app) == 0)
+            app.v4l2_mon_started = true;
+    }
 
     if (pw_thread_loop_start(app.loop) < 0) {
         LOG("ERROR: pw_thread_loop_start failed");
@@ -1303,15 +1573,19 @@ int main(int argc, char **argv) {
 
     LOG("Shutting down sp7-camd...");
     pthread_mutex_lock(&app.mgr_mtx);
-    app.cams[0].want_streaming = false;
-    app.cams[1].want_streaming = false;
+    app.cams[0].want_pw = false;
+    app.cams[0].want_v4l2 = false;
+    app.cams[1].want_pw = false;
+    app.cams[1].want_v4l2 = false;
     pthread_cond_broadcast(&app.mgr_cond);
     pthread_mutex_unlock(&app.mgr_mtx);
 
+    if (app.v4l2_mon_started) pthread_join(app.v4l2_tid, NULL);
     if (app.mgr_started) pthread_join(app.mgr_tid, NULL);
 
     pw_thread_loop_stop(app.loop);
     for (int i = 0; i < 2; i++) {
+        if (app.cams[i].v4l2_fd >= 0) close(app.cams[i].v4l2_fd);
         if (app.cams[i].stream) pw_stream_destroy(app.cams[i].stream);
         free(app.cams[i].frame_buf[0]);
         free(app.cams[i].frame_buf[1]);

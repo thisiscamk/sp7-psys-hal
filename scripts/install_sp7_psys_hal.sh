@@ -54,10 +54,14 @@ dkms add -m "$PKG_NAME" -v "$PKG_VER"
 dkms build -m "$PKG_NAME" -v "$PKG_VER" -k "$KVER"
 dkms install -m "$PKG_NAME" -v "$PKG_VER" -k "$KVER" --force
 
-# Install udev rules, modprobe blacklist, and boot module list
+# Install udev rules, modprobe overrides (blacklist ipu6 + dw9719 AF + v4l2loopback), and boot module list
 install -m 644 "$ROOT_DIR/configs/udev/72-sp7-ipu-psys.rules" /etc/udev/rules.d/
-install -m 644 "$ROOT_DIR/configs/modprobe/99-sp7-psys-hal.conf" /etc/modprobe.d/
+rm -f /etc/modprobe.d/99-sp7-psys-hal.conf
+install -m 644 "$ROOT_DIR/configs/modprobe/zz-sp7-psys-hal.conf" /etc/modprobe.d/
 install -m 644 "$ROOT_DIR/configs/modules-load/sp7-psys-hal.conf" /etc/modules-load.d/
+if modinfo -k "$KVER" v4l2loopback >/dev/null 2>&1; then
+    install -m 644 "$ROOT_DIR/configs/modules-load/sp7-psys-hal-v4l2loopback.conf" /etc/modules-load.d/
+fi
 
 udevadm control --reload-rules
 udevadm trigger --subsystem-match=intel-ipu4-psys --action=change
